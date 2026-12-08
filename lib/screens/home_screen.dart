@@ -1,4 +1,3 @@
-import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:webview_flutter/webview_flutter.dart';
@@ -16,32 +15,42 @@ class _HomeScreenState extends State<HomeScreen> {
   int _tabIndex = 0;
   DateTime _selectedDate = DateTime.now();
   bool _loading = true;
-  String? _statusMsg;
+  String? _errorMsg;
 
-  List<dynamic> _summaries = [];
-  List<dynamic> _typeBalances = [];
-  List<dynamic> _accountBalances = [];
-  String _batchTimesheetText = '';
-  String _batchEventsText = '';
+  Map<String, dynamic>? _summary;
+  List<Map<String, dynamic>> _typeBalances = [];
+  List<Map<String, dynamic>> _accountBalances = [];
+  List<Map<String, dynamic>> _days = [];
+  List<Map<String, dynamic>> _absences = [];
+  List<Map<String, dynamic>> _events = [];
+  List<String> _domLines = [];
 
   late final WebViewController _bridgeController;
+  bool _initialLoaded = false;
 
   @override
   void initState() {
     super.initState();
-    _initPersistentBridge();
+    _initHiddenBridge();
   }
 
-  void _initPersistentBridge() {
+  void _initHiddenBridge() {
     _bridgeController = WebViewController()
       ..setJavaScriptMode(JavaScriptMode.unrestricted)
       ..setNavigationDelegate(
         NavigationDelegate(
           onPageFinished: (url) async {
             SapService().attachBridge(_bridgeController);
-            await SapService().resolveIdentityFromCurrentUrl(url);
-            if (_loading) {
-              _loadAllData();
+            if (!_initialLoaded) {
+              _initialLoaded = true;
+              // Wait briefly for SAP UI5 SPA to render and resolve UUID
+              for (int i = 0; i < 16; i++) {
+                await Future.delayed(const Duration(milliseconds: 500));
+                if (!mounted) return;
+                await SapService().resolveIdentity(hintUrl: url);
+                if (SapService().assignmentUuid != null) break;
+              }
+              await _loadAllData();
             }
           },
         ),
@@ -50,40 +59,47 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _loadAllData() async {
+    if (!mounted) return;
     setState(() {
       _loading = true;
-      _statusMsg = null;
+      _errorMsg = null;
     });
 
     final dateIso = DateFormat('yyyy-MM-dd').format(_selectedDate);
-    final weekStart = _selectedDate
-        .subtract(Duration(days: _selectedDate.weekday - 1));
+    final weekStart =
+        _selectedDate.subtract(Duration(days: _selectedDate.weekday - 1));
     final weekEnd = weekStart.add(const Duration(days: 6));
     final startIso = DateFormat('yyyy-MM-dd').format(weekStart);
     final endIso = DateFormat('yyyy-MM-dd').format(weekEnd);
 
-    await SapService().resolveIdentityFromCurrentUrl('');
+    await SapService().resolveIdentity();
 
-    final summaries = await SapService().fetchTimeSheetSummaries(dateIso);
+    final summary = await SapService().fetchTimeSheetSummary(dateIso);
     final types = await SapService().fetchTimeTypeBalances(dateIso);
     final accounts = await SapService().fetchTimeAccountBalances(dateIso);
-    final batch =
-        await SapService().fetchBatchAttendanceAndEvents(startIso, endIso);
+    final odata =
+        await SapService().fetchAttendanceAndClockEvents(startIso, endIso);
+    final dom = await SapService().scrapeRenderedTimesheetLines();
 
     if (!mounted) return;
     setState(() {
-      _summaries = summaries;
+      _summary = summary;
       _typeBalances = types;
       _accountBalances = accounts;
-      _batchTimesheetText = (batch?['timesheetBatch'] ?? '').toString();
-      _batchEventsText = (batch?['eventsBatch'] ?? '').toString();
+      _days = (odata['days'] as List?)?.cast<Map<String, dynamic>>() ?? [];
+      _absences =
+          (odata['absences'] as List?)?.cast<Map<String, dynamic>>() ?? [];
+      _events = (odata['events'] as List?)?.cast<Map<String, dynamic>>() ?? [];
+      _domLines = dom;
       _loading = false;
-      if (SapService().assignmentUuid == null) {
-        _statusMsg =
-            'Đang đồng bộ UUID phiên SAP... Kéo xuống để tải lại hoặc dùng tab Web SAP.';
+
+      if (_summary == null && _typesEmpty() && _domLines.isEmpty) {
+        _errorMsg = 'Không tải được dữ liệu SAP. Kéo xuống để thử lại hoặc đăng nhập lại.';
       }
     });
   }
+
+  bool _typesEmpty() => _typeBalances.isEmpty && _accountBalances.isEmpty;
 
   Future<void> _logout() async {
     await SapService().clearCredentials();
@@ -92,21 +108,6 @@ class _HomeScreenState extends State<HomeScreen> {
       MaterialPageRoute(builder: (_) => const LoginScreen()),
       (route) => false,
     );
-  }
-
-  List<Map<String, dynamic>> _extractJsonArraysFromBatch(String raw) {
-    final List<Map<String, dynamic>> items = [];
-    final regex = RegExp(r'\{"@odata[^]*?"value"\s*:\s*\[([^\]]*)\]\}');
-    for (final m in regex.allMatches(raw)) {
-      try {
-        final obj = jsonDecode(m.group(0)!) as Map<String, dynamic>;
-        final vals = obj['value'] as List<dynamic>? ?? [];
-        for (final v in vals) {
-          if (v is Map<String, dynamic>) items.add(v);
-        }
-      } catch (_) {}
-    }
-    return items;
   }
 
   @override
@@ -122,23 +123,25 @@ class _HomeScreenState extends State<HomeScreen> {
           IconButton(
             icon: const Icon(Icons.refresh_rounded, color: Colors.white),
             onPressed: _loadAllData,
-            tooltip: 'Tải lại dữ liệu',
+            tooltip: 'Tải lại',
           ),
         ],
       ),
       body: Stack(
         children: [
-          // Keep persistent WebView alive (also powers Tab 2 Web SAP directly!)
-          Positioned.fill(
-            child: Offstage(
-              offstage: _tabIndex != 2,
+          // Always-hidden 1x1 bridge WebView (NO Web SAP tab shown!)
+          Offstage(
+            offstage: true,
+            child: SizedBox(
+              width: 1,
+              height: 1,
               child: WebViewWidget(controller: _bridgeController),
             ),
           ),
 
           if (_tabIndex == 0) _buildTimesheetTab(),
           if (_tabIndex == 1) _buildLeaveBalanceTab(),
-          if (_tabIndex == 3) _buildAccountTab(),
+          if (_tabIndex == 2) _buildAccountTab(),
         ],
       ),
       bottomNavigationBar: NavigationBar(
@@ -158,11 +161,6 @@ class _HomeScreenState extends State<HomeScreen> {
             label: 'Quỹ phép',
           ),
           NavigationDestination(
-            icon: Icon(Icons.public_outlined),
-            selectedIcon: Icon(Icons.public, color: Color(0xFF00ACBB)),
-            label: 'Web SAP',
-          ),
-          NavigationDestination(
             icon: Icon(Icons.person_outline),
             selectedIcon: Icon(Icons.person, color: Color(0xFF00ACBB)),
             label: 'Tài khoản',
@@ -172,27 +170,25 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  // ── TAB 1: BẢNG CÔNG NHANH ───────────────────────────────────────────────
+  // ── TAB 1: BẢNG CÔNG NATIVE ──────────────────────────────────────────────
 
   Widget _buildTimesheetTab() {
     final weekStart =
         _selectedDate.subtract(Duration(days: _selectedDate.weekday - 1));
     final weekEnd = weekStart.add(const Duration(days: 6));
     final fmt = DateFormat('dd/MM/yyyy');
-    final tsRecords = _extractJsonArraysFromBatch(_batchTimesheetText);
-    final evRecords = _extractJsonArraysFromBatch(_batchEventsText);
 
     return RefreshIndicator(
       onRefresh: _loadAllData,
       child: ListView(
         padding: const EdgeInsets.all(16),
         children: [
-          // Date switcher card
+          // Week selector
           Card(
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
             color: Colors.white,
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
             child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
@@ -206,7 +202,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
                   Column(
                     children: [
-                      const Text('TUẦN LÀM VIỆC',
+                      const Text('TUẦN CHẤM CÔNG',
                           style: TextStyle(
                               fontSize: 11,
                               fontWeight: FontWeight.bold,
@@ -234,174 +230,214 @@ class _HomeScreenState extends State<HomeScreen> {
 
           if (_loading)
             const Padding(
-              padding: EdgeInsets.all(32),
+              padding: EdgeInsets.all(36),
               child: Center(
                   child: CircularProgressIndicator(color: Color(0xFF00ACBB))),
             )
           else ...[
-            if (_statusMsg != null)
-              Container(
-                padding: const EdgeInsets.all(12),
-                margin: const EdgeInsets.only(bottom: 12),
-                decoration: BoxDecoration(
-                  color: Colors.amber.shade50,
-                  borderRadius: BorderRadius.circular(12),
+            if (_errorMsg != null)
+              Card(
+                color: Colors.red.shade50,
+                child: Padding(
+                  padding: const EdgeInsets.all(14),
+                  child: Text(_errorMsg!,
+                      style: const TextStyle(color: Colors.red, fontSize: 13)),
                 ),
-                child: Text(_statusMsg!,
-                    style: TextStyle(color: Colors.amber.shade900, fontSize: 13)),
               ),
 
-            // Summary Cards from /rest/timemanagement/attendance/v1/timeSheetSummaries
-            if (_summaries.isNotEmpty) ...[
-              const Text('Tổng quan bảng công',
-                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
-              const SizedBox(height: 8),
-              ..._summaries.map((item) => _summaryCard(item)),
-              const SizedBox(height: 14),
-            ],
+            // Summary Card from SAP REST timeSheetSummaries
+            if (_summary != null) _buildSummaryCard(_summary!),
 
-            // Clock-in / Clock-out Events
+            const SizedBox(height: 14),
             const Text('Sự kiện quẹt thẻ (Clock In / Out)',
-                style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+                style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
             const SizedBox(height: 8),
-            if (evRecords.isEmpty)
+            if (_events.isEmpty)
               Card(
                 color: Colors.white,
                 shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(14)),
                 child: const Padding(
-                  padding: EdgeInsets.all(16),
+                  padding: EdgeInsets.all(14),
                   child: Text(
-                    'Không có sự kiện quẹt thẻ thô nào được ghi nhận trong tuần này (hoặc chỉ có bản ghi tăng ca/nghỉ phép bên dưới).',
+                    'Chưa có sự kiện quẹt thẻ (Clock In/Out) được ghi nhận trong tuần này.',
                     style: TextStyle(color: Colors.black54, fontSize: 13),
                   ),
                 ),
               )
             else
-              ...evRecords.map((ev) => Card(
+              ..._events.map((ev) => Card(
                     color: Colors.white,
                     margin: const EdgeInsets.only(bottom: 8),
+                    shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14)),
                     child: ListTile(
-                      leading: const Icon(Icons.fingerprint,
-                          color: Color(0xFF00ACBB)),
+                      leading: const CircleAvatar(
+                        backgroundColor: Color(0xFFE0F7FA),
+                        child: Icon(Icons.fingerprint, color: Color(0xFF00ACBB)),
+                      ),
                       title: Text(
-                          '${ev['typeName'] ?? ev['eventType'] ?? 'Quẹt thẻ'}'),
+                          '${ev['timeEventTypeCode'] ?? ev['typeName'] ?? 'Quẹt thẻ'}',
+                          style: const TextStyle(fontWeight: FontWeight.bold)),
                       subtitle: Text(
-                          '${ev['timestamp'] ?? ev['eventDate'] ?? ''}'),
+                          '${ev['eventDate'] ?? ''} • ${ev['eventTime'] ?? ev['timestamp'] ?? ''}'),
                     ),
                   )),
-            const SizedBox(height: 14),
 
-            // Detailed Timesheet / OData Records
-            if (tsRecords.isNotEmpty) ...[
-              const Text('Chi tiết công & Tăng ca / Nghỉ phép',
-                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+            if (_days.isNotEmpty) ...[
+              const SizedBox(height: 14),
+              const Text('Lịch làm việc & Công từng ngày',
+                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
               const SizedBox(height: 8),
-              ...tsRecords.map((r) => Card(
+              ..._days.map((d) => Card(
                     color: Colors.white,
                     margin: const EdgeInsets.only(bottom: 8),
-                    child: Padding(
-                      padding: const EdgeInsets.all(14),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: r.entries
-                            .where((e) =>
-                                e.value != null &&
-                                !e.key.startsWith('@') &&
-                                e.value.toString().isNotEmpty)
-                            .take(8)
-                            .map((e) => Padding(
-                                  padding: const EdgeInsets.only(bottom: 4),
-                                  child: Row(
-                                    mainAxisAlignment:
-                                        MainAxisAlignment.spaceBetween,
-                                    children: [
-                                      Text(e.key,
-                                          style: const TextStyle(
-                                              fontSize: 12,
-                                              color: Colors.black54)),
-                                      Flexible(
-                                        child: Text(
-                                          e.value.toString(),
-                                          style: const TextStyle(
-                                              fontSize: 13,
-                                              fontWeight: FontWeight.w600),
-                                          textAlign: TextAlign.right,
-                                        ),
-                                      ),
-                                    ],
-                                  ),
-                                ))
-                            .toList(),
+                    shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14)),
+                    child: ListTile(
+                      title: Text('${d['date'] ?? d['shiftDate'] ?? ''}',
+                          style: const TextStyle(fontWeight: FontWeight.bold)),
+                      subtitle: Text(
+                        'Kế hoạch: ${d['plannedWorkingTime'] ?? d['plannedHours'] ?? '-'} • Đã ghi: ${d['recordedWorkingTime'] ?? d['recordedHours'] ?? '-'}',
                       ),
                     ),
                   )),
             ],
 
-            const SizedBox(height: 10),
-            OutlinedButton.icon(
-              onPressed: () => setState(() => _tabIndex = 2),
-              icon: const Icon(Icons.open_in_browser),
-              label: const Text('Mở bảng công SAP gốc (Tab Web SAP)'),
-              style: OutlinedButton.styleFrom(
-                foregroundColor: const Color(0xFF00ACBB),
-                side: const BorderSide(color: Color(0xFF00ACBB)),
-                padding: const EdgeInsets.symmetric(vertical: 12),
+            if (_absences.isNotEmpty) ...[
+              const SizedBox(height: 14),
+              const Text('Nghỉ phép / Vắng mặt trong tuần',
+                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
+              const SizedBox(height: 8),
+              ..._absences.map((a) => Card(
+                    color: Colors.white,
+                    margin: const EdgeInsets.only(bottom: 8),
+                    shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(14)),
+                    child: ListTile(
+                      leading: const Icon(Icons.event_busy, color: Colors.orange),
+                      title: Text('${a['timeTypeName'] ?? a['timeType'] ?? 'Nghỉ phép'}'),
+                      subtitle: Text(
+                          '${a['startDate'] ?? ''} → ${a['endDate'] ?? ''} • ${a['approvalStatus'] ?? ''}'),
+                    ),
+                  )),
+            ],
+
+            if (_summary == null && _days.isEmpty && _domLines.isNotEmpty) ...[
+              const SizedBox(height: 14),
+              const Text('Dữ liệu từ bảng công',
+                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
+              const SizedBox(height: 8),
+              Card(
+                color: Colors.white,
                 shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(12)),
+                    borderRadius: BorderRadius.circular(14)),
+                child: Padding(
+                  padding: const EdgeInsets.all(14),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: _domLines
+                        .where((l) => l.length > 2)
+                        .take(25)
+                        .map((l) => Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 3),
+                              child: Text(l, style: const TextStyle(fontSize: 13)),
+                            ))
+                        .toList(),
+                  ),
+                ),
               ),
-            ),
+            ],
           ],
         ],
       ),
     );
   }
 
-  Widget _summaryCard(dynamic item) {
-    if (item is! Map) return const SizedBox.shrink();
+  Widget _buildSummaryCard(Map<String, dynamic> s) {
+    final start = (s['startDate'] ?? '').toString();
+    final end = (s['endDate'] ?? '').toString();
+    final statusName = (s['status']?['formattedName'] ?? '—').toString();
+    final planned = (s['plannedTime']?['formattedWithUnit'] ?? '—').toString();
+    final recorded = (s['recordedTime']?['formattedWithUnit'] ?? '—').toString();
+    final overtime =
+        (s['recordedOvertime']?['formattedWithUnit'] ?? '0:00 giờ').toString();
+    final missingDays =
+        (s['workingDaysWithoutRecordingUntilAtDate']?['formattedWithUnit'] ?? '0 ngày')
+            .toString();
+    final diff =
+        (s['differencePlannedAndRecordedTimeUntilAtDate']?['formattedWithUnit'] ?? '0 giờ')
+            .toString();
+
     return Card(
       color: Colors.white,
-      margin: const EdgeInsets.only(bottom: 10),
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+      elevation: 2,
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            if (item['period'] != null || item['startDate'] != null)
-              Text(
-                'Kỳ: ${item['startDate'] ?? ''} → ${item['endDate'] ?? ''}',
-                style: const TextStyle(
-                    fontWeight: FontWeight.bold, color: Color(0xFF00ACBB)),
-              ),
-            const SizedBox(height: 6),
-            ...item.entries
-                .where((e) =>
-                    e.value != null &&
-                    e.value is! List &&
-                    e.value is! Map &&
-                    e.value.toString().isNotEmpty)
-                .map((e) => Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 3),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          Text(e.key,
-                              style: const TextStyle(
-                                  fontSize: 13, color: Colors.black54)),
-                          Text(e.value.toString(),
-                              style: const TextStyle(
-                                  fontSize: 13, fontWeight: FontWeight.bold)),
-                        ],
-                      ),
-                    )),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Text(
+                  start.isNotEmpty ? '$start → $end' : 'Tuần hiện tại',
+                  style: const TextStyle(
+                      fontWeight: FontWeight.bold,
+                      fontSize: 14,
+                      color: Color(0xFF00ACBB)),
+                ),
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF00ACBB).withOpacity(0.14),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Text(
+                    statusName,
+                    style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.bold,
+                        color: Color(0xFF00838F)),
+                  ),
+                ),
+              ],
+            ),
+            const Divider(height: 20),
+            _rowStat('Thời gian kế hoạch', planned),
+            _rowStat('Thời gian đã ghi', recorded, highlight: true),
+            _rowStat('Tăng ca đã ghi', overtime),
+            _rowStat('Ngày chưa có công', missingDays),
+            _rowStat('Chênh lệch tới hôm nay', diff),
           ],
         ),
       ),
     );
   }
 
-  // ── TAB 2: QUỸ PHÉP & NGHỈ PHÉP ──────────────────────────────────────────
+  Widget _rowStat(String label, String val, {bool highlight = false}) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        children: [
+          Text(label, style: const TextStyle(fontSize: 13, color: Colors.black54)),
+          Text(
+            val,
+            style: TextStyle(
+              fontSize: 14,
+              fontWeight: FontWeight.bold,
+              color: highlight ? const Color(0xFF00ACBB) : Colors.black87,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  // ── TAB 2: QUỸ PHÉP ──────────────────────────────────────────────────────
 
   Widget _buildLeaveBalanceTab() {
     return RefreshIndicator(
@@ -409,7 +445,7 @@ class _HomeScreenState extends State<HomeScreen> {
       child: ListView(
         padding: const EdgeInsets.all(16),
         children: [
-          const Text('Số dư loại thời gian (Quỹ phép)',
+          const Text('Quỹ phép hiện có',
               style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
           const SizedBox(height: 10),
           if (_typeBalances.isEmpty)
@@ -417,12 +453,15 @@ class _HomeScreenState extends State<HomeScreen> {
               color: Colors.white,
               child: Padding(
                 padding: EdgeInsets.all(16),
-                child: Text('Chưa có dữ liệu quỹ phép hoặc đang tải...'),
+                child: Text('Không có dữ liệu quỹ phép.'),
               ),
             )
           else
-            ..._typeBalances.map((b) {
-              final m = b as Map<String, dynamic>;
+            ..._typeBalances.map((m) {
+              final name =
+                  (m['timeType']?['externalName'] ?? 'Loại phép').toString();
+              final bal = (m['balance']?['formattedWithUnit'] ?? '0 ngày')
+                  .toString();
               return Card(
                 color: Colors.white,
                 margin: const EdgeInsets.only(bottom: 10),
@@ -431,55 +470,73 @@ class _HomeScreenState extends State<HomeScreen> {
                 child: ListTile(
                   leading: const CircleAvatar(
                     backgroundColor: Color(0xFFE0F7FA),
-                    child: Icon(Icons.event_available, color: Color(0xFF00ACBB)),
+                    child: Icon(Icons.beach_access, color: Color(0xFF00ACBB)),
                   ),
-                  title: Text(
-                      (m['timeTypeName'] ?? m['timeType'] ?? 'Loại phép').toString(),
-                      style: const TextStyle(fontWeight: FontWeight.bold)),
-                  subtitle: Text(
-                      'Khả dụng: ${m['balance'] ?? m['formattedBalance'] ?? '0'} ${m['unit'] ?? ''}'),
+                  title: Text(name, style: const TextStyle(fontWeight: FontWeight.bold)),
+                  trailing: Text(bal,
+                      style: const TextStyle(
+                          fontSize: 15,
+                          fontWeight: FontWeight.bold,
+                          color: Color(0xFF00ACBB))),
                 ),
               );
             }),
-          const SizedBox(height: 16),
-          const Text('Chi tiết tài khoản thời gian',
-              style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
-          const SizedBox(height: 10),
-          ..._accountBalances.map((acc) {
-            final m = acc as Map<String, dynamic>;
-            return Card(
-              color: Colors.white,
-              margin: const EdgeInsets.only(bottom: 10),
-              shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(14)),
-              child: Padding(
-                padding: const EdgeInsets.all(14),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      (m['accountName'] ?? m['timeAccountType'] ?? 'Tài khoản')
-                          .toString(),
-                      style: const TextStyle(
-                          fontWeight: FontWeight.bold,
-                          color: Color(0xFF00ACBB)),
-                    ),
-                    const SizedBox(height: 6),
-                    Text(
-                        'Hiệu lực: ${m['validityStartDate'] ?? m['startDate'] ?? ''} → ${m['validityEndDate'] ?? m['endDate'] ?? ''}'),
-                    Text(
-                        'Số dư: ${m['balance'] ?? 0} ${m['unit'] ?? ''}'),
-                  ],
+
+          if (_accountBalances.isNotEmpty) ...[
+            const SizedBox(height: 16),
+            const Text('Chi tiết tài khoản theo kỳ',
+                style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
+            const SizedBox(height: 10),
+            ..._accountBalances.map((m) {
+              final ta = m['timeAccount'] as Map<String, dynamic>? ?? {};
+              final typeName =
+                  (ta['timeAccountType']?['externalName'] ?? 'Tài khoản phép')
+                      .toString();
+              final start = (ta['bookableStartDate'] ?? '').toString();
+              final end = (ta['bookableEndDate'] ?? '').toString();
+              final bals = m['balances'] as Map<String, dynamic>? ?? {};
+              final avail =
+                  (bals['available']?['formattedWithUnit'] ?? '0 ngày')
+                      .toString();
+              final taken =
+                  (bals['taken']?['formattedWithUnit'] ?? '0 ngày').toString();
+              final earned =
+                  (bals['earned']?['formattedWithUnit'] ?? '0 ngày').toString();
+
+              return Card(
+                color: Colors.white,
+                margin: const EdgeInsets.only(bottom: 10),
+                shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(14)),
+                child: Padding(
+                  padding: const EdgeInsets.all(14),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(typeName,
+                          style: const TextStyle(
+                              fontWeight: FontWeight.bold,
+                              color: Color(0xFF00ACBB))),
+                      if (start.isNotEmpty)
+                        Text('Kỳ: $start → $end',
+                            style: const TextStyle(
+                                fontSize: 12, color: Colors.black54)),
+                      const SizedBox(height: 8),
+                      _rowStat('Số dư khả dụng', avail, highlight: true),
+                      _rowStat('Đã kiếm được', earned),
+                      _rowStat('Đã nghỉ', taken),
+                    ],
+                  ),
                 ),
-              ),
-            );
-          }),
+              );
+            }),
+          ],
         ],
       ),
     );
   }
 
-  // ── TAB 4: TÀI KHOẢN ─────────────────────────────────────────────────────
+  // ── TAB 3: TÀI KHOẢN ─────────────────────────────────────────────────────
 
   Widget _buildAccountTab() {
     return ListView(
@@ -509,8 +566,8 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
                 const SizedBox(height: 4),
                 Text(
-                  'UUID: ${SapService().assignmentUuid ?? 'Đang lấy...'}',
-                  style: const TextStyle(fontSize: 12, color: Colors.black54),
+                  'Assignment UUID: ${SapService().assignmentUuid ?? 'Chưa đồng bộ'}',
+                  style: const TextStyle(fontSize: 11, color: Colors.black54),
                 ),
               ],
             ),
@@ -524,7 +581,7 @@ class _HomeScreenState extends State<HomeScreen> {
             children: [
               ListTile(
                 leading: const Icon(Icons.sync, color: Color(0xFF00ACBB)),
-                title: const Text('Đồng bộ lại dữ liệu SAP'),
+                title: const Text('Làm mới dữ liệu SAP'),
                 onTap: () {
                   setState(() => _tabIndex = 0);
                   _loadAllData();
@@ -533,7 +590,7 @@ class _HomeScreenState extends State<HomeScreen> {
               const Divider(height: 1),
               ListTile(
                 leading: const Icon(Icons.logout, color: Colors.red),
-                title: const Text('Đăng xuất tài khoản',
+                title: const Text('Đăng xuất / Đổi tài khoản',
                     style: TextStyle(color: Colors.red)),
                 onTap: _logout,
               ),
