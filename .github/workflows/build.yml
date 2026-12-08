@@ -1,0 +1,112 @@
+name: Build Check Cong LITEON (Android & iOS)
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build_android:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: actions/setup-java@v4
+      with:
+        distribution: 'temurin'
+        java-version: '17'
+
+    - uses: subosito/flutter-action@v2
+      with:
+        flutter-version: '3.24.x'
+        channel: 'stable'
+        cache: true
+
+    - name: Scaffold Android & Render Liteon Logo Icon
+      run: |
+        sudo apt-get update && sudo apt-get install -y librsvg2-bin imagemagick
+        rm -rf android
+        flutter create --project-name liteoncheckin --platforms=android --org com.vudatz .
+        sed -i 's/android:label="[^"]*"/android:label="Check công LITEON"/' android/app/src/main/AndroidManifest.xml
+        sed -i '/<manifest/a \    <uses-permission android:name="android.permission.INTERNET"\/>' android/app/src/main/AndroidManifest.xml
+
+        # Render official Lite-On SVG onto crisp 1024x1024 white square
+        rsvg-convert -w 820 assets/icon/liteon-logo.svg -o /tmp/logo.png
+        convert -size 1024x1024 xc:white /tmp/logo.png -gravity center -composite /tmp/icon_1024.png
+        for dir in android/app/src/main/res/mipmap-*; do
+          if [ -f "$dir/ic_launcher.png" ]; then
+            cp /tmp/icon_1024.png "$dir/ic_launcher.png"
+          fi
+        done
+
+        flutter pub get
+
+    - name: Build Release APK
+      run: flutter build apk --release
+
+    - name: Rename APK
+      run: cp build/app/outputs/flutter-apk/app-release.apk Check-Cong-LITEON-v1.0.0.apk
+
+    - name: Publish APK to GitHub Release
+      uses: softprops/action-gh-release@v2
+      with:
+        tag_name: v1.0.0
+        name: Check công LITEON v1.0.0
+        body: |
+          📱 Check công LITEON v1.0.0 (Android APK & iOS IPA):
+          - Đăng nhập 1 chạm SAP SuccessFactors Liteon (SAML2 SSO + ghi nhớ tài khoản).
+          - Tra cứu nhanh Bảng công tuần, Tăng ca, Nghỉ phép & Sự kiện quẹt thẻ.
+          - Tra cứu Quỹ phép năm (REST API trực tiếp, không lag như web SAP).
+          - Có sẵn tab Web SAP dự phòng.
+        files: Check-Cong-LITEON-v1.0.0.apk
+
+  build_ios:
+    name: Build iOS Unsigned IPA
+    runs-on: macos-latest
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - uses: subosito/flutter-action@v2
+      with:
+        flutter-version: '3.24.x'
+        channel: 'stable'
+        cache: true
+
+    - name: Scaffold iOS & Render Liteon Logo Icon
+      run: |
+        brew install librsvg imagemagick
+        rm -rf ios
+        flutter create --project-name liteoncheckin --platforms=ios --org com.vudatz .
+        /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName 'Check công LITEON'" ios/Runner/Info.plist || \
+          /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string 'Check công LITEON'" ios/Runner/Info.plist
+
+        rsvg-convert -w 820 assets/icon/liteon-logo.svg -o /tmp/logo.png
+        magick -size 1024x1024 xc:white /tmp/logo.png -gravity center -composite /tmp/icon_1024.png
+        ICON_DIR="ios/Runner/Assets.xcassets/AppIcon.appiconset"
+        for f in "$ICON_DIR"/*.png; do
+          W=$(sips -g pixelWidth "$f" | awk '/pixelWidth/{print $2}')
+          H=$(sips -g pixelHeight "$f" | awk '/pixelHeight/{print $2}')
+          sips -z "$H" "$W" /tmp/icon_1024.png --out "$f" >/dev/null
+        done
+
+        flutter pub get
+
+    - name: Build iOS Release (No Codesign)
+      run: flutter build ios --release --no-codesign
+
+    - name: Package & Publish IPA
+      run: |
+        mkdir -p Payload
+        cp -r build/ios/iphoneos/Runner.app Payload/
+        zip -r Check-Cong-LITEON-v1.0.0-unsigned.ipa Payload
+
+    - uses: softprops/action-gh-release@v2
+      with:
+        tag_name: v1.0.0
+        files: Check-Cong-LITEON-v1.0.0-unsigned.ipa
