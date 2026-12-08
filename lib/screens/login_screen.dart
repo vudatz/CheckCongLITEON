@@ -15,32 +15,31 @@ class _LoginScreenState extends State<LoginScreen> {
   final _emailCtrl = TextEditingController();
   final _passCtrl = TextEditingController();
   bool _obscure = true;
-  bool _remember = true;
   bool _isLoggingIn = false;
+  bool _autoMode = false;
   String _statusText = '';
   String? _errorMsg;
 
   WebViewController? _ssoController;
-  bool _submittedUser = false;
-  bool _submittedPass = false;
+  bool _submittedSso = false;
   bool _completed = false;
+  bool _navigatedToTimesheet = false;
   bool _showManualWebView = false;
 
   @override
   void initState() {
     super.initState();
-    _loadSaved();
+    _checkSavedAndAutoLogin();
   }
 
-  Future<void> _loadSaved() async {
+  Future<void> _checkSavedAndAutoLogin() async {
     final creds = await SapService().getSavedCredentials();
     if (!mounted) return;
-    if (creds['email']!.isNotEmpty) {
+    if (creds['email']!.isNotEmpty && creds['password']!.isNotEmpty) {
       _emailCtrl.text = creds['email']!;
       _passCtrl.text = creds['password']!;
-      if (_passCtrl.text.isNotEmpty) {
-        _startSsoLogin();
-      }
+      setState(() => _autoMode = true);
+      _startSsoLogin();
     }
   }
 
@@ -48,7 +47,10 @@ class _LoginScreenState extends State<LoginScreen> {
     final email = _emailCtrl.text.trim();
     final pass = _passCtrl.text;
     if (email.isEmpty || pass.isEmpty) {
-      setState(() => _errorMsg = 'Vui lòng nhập đầy đủ Email và Mật khẩu SAP.');
+      setState(() {
+        _autoMode = false;
+        _errorMsg = 'Vui lòng nhập đầy đủ Email và Mật khẩu SAP.';
+      });
       return;
     }
 
@@ -59,10 +61,10 @@ class _LoginScreenState extends State<LoginScreen> {
     setState(() {
       _isLoggingIn = true;
       _errorMsg = null;
-      _statusText = 'Đang kết nối cổng SSO LITEON...';
-      _submittedUser = false;
-      _submittedPass = false;
+      _statusText = 'Đang kết nối SAP SSO LITEON...';
+      _submittedSso = false;
       _completed = false;
+      _navigatedToTimesheet = false;
       _showManualWebView = false;
     });
 
@@ -78,11 +80,11 @@ class _LoginScreenState extends State<LoginScreen> {
 
             // Step 1: SAP IAS SSO login page
             if (url.contains('accounts.ondemand.com')) {
-              setState(() => _statusText = 'Đang xác thực tài khoản SAP IAS...');
+              setState(() => _statusText = 'Đang tự động đăng nhập tài khoản...');
               final safeEmail = email.replaceAll("'", "\\'");
               final safePass = pass.replaceAll("'", "\\'");
 
-              await Future.delayed(const Duration(milliseconds: 400));
+              await Future.delayed(const Duration(milliseconds: 350));
               await ctrl.runJavaScript('''
                 (function() {
                   function setNativeValue(el, val) {
@@ -106,9 +108,8 @@ class _LoginScreenState extends State<LoginScreen> {
                 })();
               ''');
 
-              // Retry check in case of 2-step email -> password SAP IAS form
-              if (!_submittedUser) {
-                _submittedUser = true;
+              if (!_submittedSso) {
+                _submittedSso = true;
                 Future.delayed(const Duration(seconds: 2), () {
                   if (!mounted || _completed) return;
                   ctrl.runJavaScript('''
@@ -126,42 +127,37 @@ class _LoginScreenState extends State<LoginScreen> {
                 });
               }
 
-              // Fallback if CAPTCHA/MFA or wrong password keeps it on IAS > 10s
-              Future.delayed(const Duration(seconds: 10), () {
-                if (mounted && !_completed && _isLoggingIn) {
+              Future.delayed(const Duration(seconds: 12), () {
+                if (mounted && !_completed && _isLoggingIn && !_navigatedToTimesheet) {
                   setState(() {
+                    _autoMode = false;
                     _showManualWebView = true;
-                    _statusText = 'Vui lòng hoàn tất xác thực (nếu có) trên trang SAP:';
+                    _statusText = 'Vui lòng kiểm tra thông tin đăng nhập SAP:';
                   });
                 }
               });
             }
 
-            // Step 2: Landed on SuccessFactors! Redirect straight to timesheet to grab UUID
+            // Step 2: Landed on SuccessFactors -> load /sf/timesheet to resolve assignmentUuid
             if (url.contains('successfactors.com')) {
-              if (!url.contains('/sf/timesheet') && !url.contains('/sf/liveprofile')) {
-                setState(() => _statusText = 'Đăng nhập thành công! Đang tải bảng công...');
-                await ctrl.loadRequest(
-                    Uri.parse('${SapService.sfBase}/sf/timesheet'));
+              if (!_navigatedToTimesheet && !url.contains('/sf/timesheet')) {
+                _navigatedToTimesheet = true;
+                setState(() => _statusText = 'Đăng nhập thành công! Đang lấy dữ liệu công...');
+                await ctrl.loadRequest(Uri.parse('${SapService.sfBase}/sf/timesheet'));
                 return;
               }
 
-              // Wait briefly for SPA hash URL #/timerecords/<UUID>/...
-              for (int i = 0; i < 12; i++) {
+              SapService().attachBridge(ctrl);
+              // Wait up to 12 seconds for SAP UI5 hash #/timerecords/<UUID>/...
+              for (int i = 0; i < 24; i++) {
                 await Future.delayed(const Duration(milliseconds: 500));
                 if (!mounted || _completed) return;
-                SapService().attachBridge(ctrl);
-                await SapService().resolveIdentityFromCurrentUrl(url);
+                await SapService().resolveIdentity(hintUrl: url);
                 if (SapService().assignmentUuid != null) break;
               }
 
               _completed = true;
-              if (_remember) {
-                await SapService().saveCredentials(email, pass);
-              } else {
-                await SapService().clearCredentials();
-              }
-              SapService().attachBridge(ctrl);
+              await SapService().saveCredentials(email, pass);
 
               if (!mounted) return;
               Navigator.of(context).pushReplacement(
@@ -181,7 +177,6 @@ class _LoginScreenState extends State<LoginScreen> {
     return Scaffold(
       body: Stack(
         children: [
-          // Offstage WebView during silent auto-SSO
           if (_ssoController != null && !_showManualWebView)
             Offstage(
               offstage: true,
@@ -220,6 +215,57 @@ class _LoginScreenState extends State<LoginScreen> {
                 ],
               ),
             )
+          else if (_autoMode)
+            // Clean Auto-Login screen on subsequent launches
+            SafeArea(
+              child: Center(
+                child: Padding(
+                  padding: const EdgeInsets.all(32),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Text(
+                        'LITEON',
+                        style: TextStyle(
+                          color: Color(0xFF00ACBB),
+                          fontSize: 38,
+                          fontWeight: FontWeight.w900,
+                          letterSpacing: 3,
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      const Text(
+                        'CHECK CÔNG • SUCCESSFACTORS',
+                        style: TextStyle(
+                          color: Color(0xFF64748B),
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 36),
+                      const CircularProgressIndicator(color: Color(0xFF00ACBB)),
+                      const SizedBox(height: 18),
+                      Text(
+                        _statusText.isEmpty ? 'Đang tự động đăng nhập...' : _statusText,
+                        style: const TextStyle(fontSize: 14, color: Color(0xFF334155)),
+                        textAlign: TextAlign.center,
+                      ),
+                      const SizedBox(height: 24),
+                      TextButton(
+                        onPressed: () {
+                          setState(() {
+                            _autoMode = false;
+                            _isLoggingIn = false;
+                            _ssoController = null;
+                          });
+                        },
+                        child: const Text('Đổi tài khoản khác'),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            )
           else
             SafeArea(
               child: Center(
@@ -228,7 +274,6 @@ class _LoginScreenState extends State<LoginScreen> {
                   child: Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      // Corporate LITEON Badge
                       Container(
                         padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
                         decoration: BoxDecoration(
@@ -267,7 +312,6 @@ class _LoginScreenState extends State<LoginScreen> {
                         ),
                       ),
                       const SizedBox(height: 28),
-
                       Card(
                         elevation: 2,
                         color: Colors.white,
@@ -280,12 +324,18 @@ class _LoginScreenState extends State<LoginScreen> {
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
                               const Text(
-                                'Đăng nhập tài khoản SAP',
+                                'Đăng nhập lần đầu',
                                 style: TextStyle(
                                   fontSize: 18,
                                   fontWeight: FontWeight.bold,
                                   color: Color(0xFF0F172A),
                                 ),
+                                textAlign: TextAlign.center,
+                              ),
+                              const SizedBox(height: 4),
+                              const Text(
+                                'Chỉ cần nhập 1 lần, các lần sau app tự đăng nhập',
+                                style: TextStyle(fontSize: 12, color: Colors.black54),
                                 textAlign: TextAlign.center,
                               ),
                               const SizedBox(height: 18),
@@ -322,27 +372,14 @@ class _LoginScreenState extends State<LoginScreen> {
                                   ),
                                 ),
                               ),
-                              const SizedBox(height: 8),
-                              Row(
-                                children: [
-                                  Checkbox(
-                                    value: _remember,
-                                    activeColor: const Color(0xFF00ACBB),
-                                    onChanged: (v) =>
-                                        setState(() => _remember = v ?? true),
-                                  ),
-                                  const Text('Ghi nhớ đăng nhập lần sau',
-                                      style: TextStyle(fontSize: 13)),
-                                ],
-                              ),
                               if (_errorMsg != null) ...[
-                                const SizedBox(height: 6),
+                                const SizedBox(height: 10),
                                 Text(_errorMsg!,
                                     style: const TextStyle(
                                         color: Colors.red, fontSize: 13)),
                               ],
                               if (_isLoggingIn) ...[
-                                const SizedBox(height: 10),
+                                const SizedBox(height: 12),
                                 Row(
                                   mainAxisAlignment: MainAxisAlignment.center,
                                   children: [
@@ -363,7 +400,7 @@ class _LoginScreenState extends State<LoginScreen> {
                                   ],
                                 ),
                               ],
-                              const SizedBox(height: 14),
+                              const SizedBox(height: 18),
                               ElevatedButton(
                                 onPressed: _isLoggingIn ? null : _startSsoLogin,
                                 style: ElevatedButton.styleFrom(
@@ -376,9 +413,9 @@ class _LoginScreenState extends State<LoginScreen> {
                                   ),
                                 ),
                                 child: const Text(
-                                  'ĐĂNG NHẬP NHANH',
+                                  'ĐĂNG NHẬP & LƯU TÀI KHOẢN',
                                   style: TextStyle(
-                                      fontSize: 15, fontWeight: FontWeight.bold),
+                                      fontSize: 14, fontWeight: FontWeight.bold),
                                 ),
                               ),
                             ],
