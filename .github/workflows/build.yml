@@ -1,4 +1,4 @@
-name: Build Check Cong LITEON (Android & iOS)
+name: Build Check Cong LITEON APK
 
 on:
   push:
@@ -50,63 +50,17 @@ jobs:
       run: flutter build apk --release
 
     - name: Rename APK
-      run: cp build/app/outputs/flutter-apk/app-release.apk Check-Cong-LITEON-v1.0.0.apk
+      run: cp build/app/outputs/flutter-apk/app-release.apk Check-Cong-LITEON-v1.0.1.apk
 
     - name: Publish APK to GitHub Release
       uses: softprops/action-gh-release@v2
       with:
-        tag_name: v1.0.0
-        name: Check công LITEON v1.0.0
+        tag_name: v1.0.1
+        name: Check công LITEON v1.0.1
         body: |
-          📱 Check công LITEON v1.0.0 (Android APK & iOS IPA):
-          - Đăng nhập 1 chạm SAP SuccessFactors Liteon (SAML2 SSO + ghi nhớ tài khoản).
-          - Tra cứu nhanh Bảng công tuần, Tăng ca, Nghỉ phép & Sự kiện quẹt thẻ.
-          - Tra cứu Quỹ phép năm (REST API trực tiếp, không lag như web SAP).
-          - Có sẵn tab Web SAP dự phòng.
-        files: Check-Cong-LITEON-v1.0.0.apk
-
-  build_ios:
-    name: Build iOS Unsigned IPA
-    runs-on: macos-latest
-
-    steps:
-    - uses: actions/checkout@v4
-
-    - uses: subosito/flutter-action@v2
-      with:
-        flutter-version: '3.24.x'
-        channel: 'stable'
-        cache: true
-
-    - name: Scaffold iOS & Render Liteon Logo Icon
-      run: |
-        brew install librsvg imagemagick
-        rm -rf ios
-        flutter create --project-name liteoncheckin --platforms=ios --org com.vudatz .
-        /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName 'Check công LITEON'" ios/Runner/Info.plist || \
-          /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string 'Check công LITEON'" ios/Runner/Info.plist
-
-        rsvg-convert -w 820 assets/icon/liteon-logo.svg -o /tmp/logo.png
-        magick -size 1024x1024 xc:white /tmp/logo.png -gravity center -composite /tmp/icon_1024.png
-        ICON_DIR="ios/Runner/Assets.xcassets/AppIcon.appiconset"
-        for f in "$ICON_DIR"/*.png; do
-          W=$(sips -g pixelWidth "$f" | awk '/pixelWidth/{print $2}')
-          H=$(sips -g pixelHeight "$f" | awk '/pixelHeight/{print $2}')
-          sips -z "$H" "$W" /tmp/icon_1024.png --out "$f" >/dev/null
-        done
-
-        flutter pub get
-
-    - name: Build iOS Release (No Codesign)
-      run: flutter build ios --release --no-codesign
-
-    - name: Package & Publish IPA
-      run: |
-        mkdir -p Payload
-        cp -r build/ios/iphoneos/Runner.app Payload/
-        zip -r Check-Cong-LITEON-v1.0.0-unsigned.ipa Payload
-
-    - uses: softprops/action-gh-release@v2
-      with:
-        tag_name: v1.0.0
-        files: Check-Cong-LITEON-v1.0.0-unsigned.ipa
+          📱 Check công LITEON v1.0.1 (Android APK):
+          - Nhập tài khoản 1 lần đầu, các lần sau tự động đăng nhập ngầm SAP SSO để lấy dữ liệu.
+          - Sửa lỗi load dữ liệu: tự động nhận diện UUID nhân viên, gọi đúng REST/OData JSON APIs kèm XHR headers + đọc dữ liệu bảng công thực tế.
+          - Giao diện 100% Native gọn nhẹ (3 tab: Bảng công, Quỹ phép, Tài khoản — đã bỏ tab Web SAP).
+        files: Check-Cong-LITEON-v1.0.1.apk
+        make_latest: true
