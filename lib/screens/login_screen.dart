@@ -71,60 +71,59 @@ class _LoginScreenState extends State<LoginScreen> {
     late final WebViewController ctrl;
     ctrl = WebViewController()
       ..setJavaScriptMode(JavaScriptMode.unrestricted)
-      ..setUserAgent(
-          'Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36')
+      ..setUserAgent(SapService.mobileUserAgent)
+      ..addJavaScriptChannel(
+        'SapBridge',
+        onMessageReceived: (msg) => SapService().onBridgeMessage(msg.message),
+      )
       ..setNavigationDelegate(
         NavigationDelegate(
           onPageFinished: (url) async {
             if (_completed || !mounted) return;
 
-            // Step 1: SAP IAS SSO login page
+            // Step 1: SAP IAS SSO login page (handles both 1-step and 2-step IAS flows)
             if (url.contains('accounts.ondemand.com')) {
               setState(() => _statusText = 'Đang tự động đăng nhập tài khoản...');
-              final safeEmail = email.replaceAll("'", "\\'");
-              final safePass = pass.replaceAll("'", "\\'");
-
-              await Future.delayed(const Duration(milliseconds: 350));
-              await ctrl.runJavaScript('''
-                (function() {
-                  function setNativeValue(el, val) {
-                    var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
-                    setter.call(el, val);
-                    el.dispatchEvent(new Event('input', { bubbles: true }));
-                    el.dispatchEvent(new Event('change', { bubbles: true }));
-                  }
-                  var u = document.querySelector('#j_username, input[name="j_username"], input[type="email"], input[id*="userid"]');
-                  var p = document.querySelector('#j_password, input[name="j_password"], input[type="password"]');
-                  if (u && !u.disabled && u.offsetParent !== null) {
-                    setNativeValue(u, '$safeEmail');
-                  }
-                  if (p && !p.disabled && p.offsetParent !== null) {
-                    setNativeValue(p, '$safePass');
-                  }
-                  var btn = document.querySelector('#logOnFormSubmit, button[type="submit"], input[type="submit"]');
-                  if (btn && ((u && u.value) || (p && p.value))) {
-                    setTimeout(function() { btn.click(); }, 250);
-                  }
-                })();
-              ''');
+              final emailJs = "'${email.replaceAll("'", "\\'")}'";
+              final passJs = "'${pass.replaceAll("'", "\\'")}'";
 
               if (!_submittedSso) {
                 _submittedSso = true;
-                Future.delayed(const Duration(seconds: 2), () {
-                  if (!mounted || _completed) return;
-                  ctrl.runJavaScript('''
-                    (function() {
-                      var p = document.querySelector('#j_password, input[name="j_password"], input[type="password"]');
-                      if (p && p.offsetParent !== null && !p.value) {
-                        var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
-                        setter.call(p, '$safePass');
-                        p.dispatchEvent(new Event('input', { bubbles: true }));
-                        var btn = document.querySelector('#logOnFormSubmit, button[type="submit"]');
-                        if (btn) setTimeout(function() { btn.click(); }, 200);
-                      }
-                    })();
-                  ''');
-                });
+                for (int attempt = 0; attempt < 16; attempt++) {
+                  if (!mounted || _completed || _navigatedToTimesheet) break;
+                  await Future.delayed(Duration(milliseconds: attempt == 0 ? 350 : 650));
+                  if (!mounted || _completed || _navigatedToTimesheet) break;
+                  try {
+                    await ctrl.runJavaScript('''
+                      (function() {
+                        if (window.location.href.indexOf('accounts.ondemand.com') === -1) return;
+                        function setNativeValue(el, val) {
+                          var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+                          setter.call(el, val);
+                          el.dispatchEvent(new Event('input', { bubbles: true }));
+                          el.dispatchEvent(new Event('change', { bubbles: true }));
+                        }
+                        var u = document.querySelector('#j_username, input[name="j_username"], input[type="email"], input[id*="userid"]');
+                        var p = document.querySelector('#j_password, input[name="j_password"], input[type="password"]');
+                        var acted = false;
+                        if (u && !u.disabled && u.offsetParent !== null && u.value !== $emailJs) {
+                          setNativeValue(u, $emailJs);
+                          acted = true;
+                        }
+                        if (p && !p.disabled && p.offsetParent !== null && p.value !== $passJs) {
+                          setNativeValue(p, $passJs);
+                          acted = true;
+                        }
+                        var btn = document.querySelector('#logOnFormSubmit, button[type="submit"], input[type="submit"]');
+                        var errEl = document.querySelector('.ids-message--error, #global-error-msg, [role="alert"]');
+                        var hasErr = errEl && errEl.innerText && errEl.innerText.trim().length > 0;
+                        if (btn && !hasErr && (acted || (u && u.offsetParent !== null && u.value === $emailJs && (!p || p.offsetParent === null)))) {
+                          setTimeout(function() { btn.click(); }, 200);
+                        }
+                      })();
+                    ''');
+                  } catch (_) {}
+                }
               }
 
               Future.delayed(const Duration(seconds: 12), () {
@@ -148,8 +147,8 @@ class _LoginScreenState extends State<LoginScreen> {
               }
 
               SapService().attachBridge(ctrl);
-              // Wait up to 12 seconds for SAP UI5 hash #/timerecords/<UUID>/...
-              for (int i = 0; i < 24; i++) {
+              // Wait up to 10 seconds for SAP UI5 hash #/timerecords/<UUID>/...
+              for (int i = 0; i < 20; i++) {
                 await Future.delayed(const Duration(milliseconds: 500));
                 if (!mounted || _completed) return;
                 await SapService().resolveIdentity(hintUrl: url);
@@ -178,13 +177,14 @@ class _LoginScreenState extends State<LoginScreen> {
       body: Stack(
         children: [
           if (_ssoController != null && !_showManualWebView)
-            Offstage(
-              offstage: true,
-              child: SizedBox(
-                width: 400,
-                height: 700,
+            Positioned.fill(
+              child: IgnorePointer(
                 child: WebViewWidget(controller: _ssoController!),
               ),
+            ),
+          if (!_showManualWebView)
+            Positioned.fill(
+              child: Container(color: const Color(0xFFF4F7F9)),
             ),
 
           if (_showManualWebView && _ssoController != null)

@@ -17,40 +17,84 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _loading = true;
   String? _errorMsg;
 
-  Map<String, dynamic>? _summary;
+  Map<String, dynamic>? _restSummary;
+  Map<String, dynamic>? _odataSummary;
   List<Map<String, dynamic>> _typeBalances = [];
   List<Map<String, dynamic>> _accountBalances = [];
   List<Map<String, dynamic>> _days = [];
-  List<Map<String, dynamic>> _absences = [];
+  List<Map<String, dynamic>> _valuationResults = [];
   List<Map<String, dynamic>> _events = [];
-  List<String> _domLines = [];
 
   late final WebViewController _bridgeController;
   bool _initialLoaded = false;
+  bool _retryingSso = false;
 
   @override
   void initState() {
     super.initState();
+    SapService().getSavedCredentials();
     _initHiddenBridge();
   }
 
   void _initHiddenBridge() {
     _bridgeController = WebViewController()
       ..setJavaScriptMode(JavaScriptMode.unrestricted)
+      ..setUserAgent(SapService.mobileUserAgent)
+      ..addJavaScriptChannel(
+        'SapBridge',
+        onMessageReceived: (msg) => SapService().onBridgeMessage(msg.message),
+      )
       ..setNavigationDelegate(
         NavigationDelegate(
           onPageFinished: (url) async {
-            SapService().attachBridge(_bridgeController);
-            if (!_initialLoaded) {
-              _initialLoaded = true;
-              // Wait briefly for SAP UI5 SPA to render and resolve UUID
-              for (int i = 0; i < 16; i++) {
-                await Future.delayed(const Duration(milliseconds: 500));
-                if (!mounted) return;
-                await SapService().resolveIdentity(hintUrl: url);
-                if (SapService().assignmentUuid != null) break;
+            if (!mounted) return;
+
+            // If session expired and redirected back to IAS SSO, auto-fill credentials silently
+            if (url.contains('accounts.ondemand.com')) {
+              final creds = await SapService().getSavedCredentials();
+              final email = creds['email'] ?? '';
+              final pass = creds['password'] ?? '';
+              if (email.isNotEmpty && pass.isNotEmpty) {
+                final emailJs = "'${email.replaceAll("'", "\\'")}'";
+                final passJs = "'${pass.replaceAll("'", "\\'")}'";
+                await _bridgeController.runJavaScript('''
+                  (function() {
+                    function setNativeValue(el, val) {
+                      var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+                      setter.call(el, val);
+                      el.dispatchEvent(new Event('input', { bubbles: true }));
+                      el.dispatchEvent(new Event('change', { bubbles: true }));
+                    }
+                    var u = document.querySelector('#j_username, input[name="j_username"], input[type="email"]');
+                    var p = document.querySelector('#j_password, input[name="j_password"], input[type="password"]');
+                    if (u && !u.disabled && u.offsetParent !== null) setNativeValue(u, $emailJs);
+                    if (p && !p.disabled && p.offsetParent !== null) setNativeValue(p, $passJs);
+                    var btn = document.querySelector('#logOnFormSubmit, button[type="submit"], input[type="submit"]');
+                    if (btn) setTimeout(function() { btn.click(); }, 250);
+                  })();
+                ''');
               }
-              await _loadAllData();
+              return;
+            }
+
+            if (url.contains('successfactors.com')) {
+              SapService().attachBridge(_bridgeController);
+              if (!url.contains('/sf/timesheet') && !_initialLoaded) {
+                await _bridgeController
+                    .loadRequest(Uri.parse('${SapService.sfBase}/sf/timesheet'));
+                return;
+              }
+              if (!_initialLoaded) {
+                _initialLoaded = true;
+                for (int i = 0; i < 16; i++) {
+                  await Future.delayed(const Duration(milliseconds: 450));
+                  if (!mounted) return;
+                  await SapService().resolveIdentity(hintUrl: url);
+                  if (SapService().assignmentUuid != null) break;
+                }
+                _retryingSso = false;
+                await _loadAllData();
+              }
             }
           },
         ),
@@ -65,41 +109,59 @@ class _HomeScreenState extends State<HomeScreen> {
       _errorMsg = null;
     });
 
+    await SapService().getSavedCredentials();
+    await SapService().resolveIdentity();
+
     final dateIso = DateFormat('yyyy-MM-dd').format(_selectedDate);
     final weekStart =
         _selectedDate.subtract(Duration(days: _selectedDate.weekday - 1));
-    final weekEnd = weekStart.add(const Duration(days: 6));
+    final weekEndNextDay = weekStart.add(const Duration(days: 7));
     final startIso = DateFormat('yyyy-MM-dd').format(weekStart);
-    final endIso = DateFormat('yyyy-MM-dd').format(weekEnd);
+    final endNextDayIso = DateFormat('yyyy-MM-dd').format(weekEndNextDay);
 
-    await SapService().resolveIdentity();
-
-    final summary = await SapService().fetchTimeSheetSummary(dateIso);
-    final types = await SapService().fetchTimeTypeBalances(dateIso);
-    final accounts = await SapService().fetchTimeAccountBalances(dateIso);
-    final odata =
-        await SapService().fetchAttendanceAndClockEvents(startIso, endIso);
-    final dom = await SapService().scrapeRenderedTimesheetLines();
+    final results = await Future.wait([
+      SapService().fetchTimeSheetSummary(dateIso),
+      SapService().fetchTimeTypeBalances(dateIso),
+      SapService().fetchTimeAccountBalances(dateIso),
+      SapService()
+          .fetchAttendanceAndClockEvents(dateIso, startIso, endNextDayIso),
+    ]);
 
     if (!mounted) return;
+
+    final restSummary = results[0] as Map<String, dynamic>?;
+    final types = results[1] as List<Map<String, dynamic>>;
+    final accounts = results[2] as List<Map<String, dynamic>>;
+    final odata = results[3] as Map<String, dynamic>;
+
+    if (odata['unauthorized'] == true && !_retryingSso) {
+      _retryingSso = true;
+      _initialLoaded = false;
+      await _bridgeController.loadRequest(Uri.parse(SapService.ssoUrl));
+      return;
+    }
+
     setState(() {
-      _summary = summary;
+      _restSummary = restSummary;
       _typeBalances = types;
       _accountBalances = accounts;
+      _odataSummary = odata['odataSummary'] as Map<String, dynamic>?;
       _days = (odata['days'] as List?)?.cast<Map<String, dynamic>>() ?? [];
-      _absences =
-          (odata['absences'] as List?)?.cast<Map<String, dynamic>>() ?? [];
+      _valuationResults = (odata['valuationResults'] as List?)
+              ?.cast<Map<String, dynamic>>() ??
+          [];
       _events = (odata['events'] as List?)?.cast<Map<String, dynamic>>() ?? [];
-      _domLines = dom;
       _loading = false;
 
-      if (_summary == null && _typesEmpty() && _domLines.isEmpty) {
-        _errorMsg = 'Không tải được dữ liệu SAP. Kéo xuống để thử lại hoặc đăng nhập lại.';
+      if (_restSummary == null &&
+          _odataSummary == null &&
+          _days.isEmpty &&
+          _typeBalances.isEmpty) {
+        _errorMsg =
+            'Không tải được dữ liệu SAP. Kéo xuống để thử lại hoặc đăng nhập lại.';
       }
     });
   }
-
-  bool _typesEmpty() => _typeBalances.isEmpty && _accountBalances.isEmpty;
 
   Future<void> _logout() async {
     await SapService().clearCredentials();
@@ -108,6 +170,70 @@ class _HomeScreenState extends State<HomeScreen> {
       MaterialPageRoute(builder: (_) => const LoginScreen()),
       (route) => false,
     );
+  }
+
+  // ── FORMATTING HELPERS ──────────────────────────────────────────────────
+
+  String _formatMinutes(dynamic raw) {
+    if (raw == null) return '0 giờ 00 phút';
+    final mins = raw is num ? raw.round() : int.tryParse(raw.toString()) ?? 0;
+    final h = mins ~/ 60;
+    final m = (mins % 60).abs();
+    return '$h giờ ${m.toString().padLeft(2, '0')} phút';
+  }
+
+  String _formatHhMmDuration(String? raw) {
+    if (raw == null || raw.trim().isEmpty) return '—';
+    final s = raw.trim();
+    final m = RegExp(r'^(-?\d+):(\d{2})').firstMatch(s);
+    if (m != null) {
+      return '${m.group(1)} giờ ${m.group(2)} phút';
+    }
+    return s;
+  }
+
+  String _shortTime(String? raw) {
+    if (raw == null || raw.isEmpty) return '';
+    final m = RegExp(r'(\d{2}:\d{2})').firstMatch(raw);
+    return m?.group(1) ?? raw;
+  }
+
+  /// Parses `timestampLocal` WITHOUT `.toLocal()` shift because SAP's `timestampLocal`
+  /// already stores the employee's local wall-clock time.
+  Map<String, String> _parseTimestampLocal(String raw) {
+    final m = RegExp(r'^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})')
+        .firstMatch(raw.trim());
+    if (m != null) {
+      final y = m.group(1)!;
+      final mo = m.group(2)!;
+      final d = m.group(3)!;
+      final hh = m.group(4)!;
+      final mm = m.group(5)!;
+      return {
+        'dateIso': '$y-$mo-$d',
+        'displayDate': '$d/$mo/$y',
+        'timeHm': '$hh:$mm',
+      };
+    }
+    return {'dateIso': '', 'displayDate': raw, 'timeHm': ''};
+  }
+
+  String _weekdayLabelVi(String shiftDate) {
+    final dt = DateTime.tryParse(shiftDate);
+    if (dt == null) return shiftDate;
+    const names = {
+      1: 'Thứ Hai',
+      2: 'Thứ Ba',
+      3: 'Thứ Tư',
+      4: 'Thứ Năm',
+      5: 'Thứ Sáu',
+      6: 'Thứ Bảy',
+      7: 'Chủ Nhật',
+    };
+    final todayIso = DateFormat('yyyy-MM-dd').format(DateTime.now());
+    final dStr = DateFormat('dd/MM').format(dt);
+    final suffix = shiftDate == todayIso ? ' (Hôm nay)' : '';
+    return '${names[dt.weekday] ?? ''}, $dStr$suffix';
   }
 
   @override
@@ -129,19 +255,23 @@ class _HomeScreenState extends State<HomeScreen> {
       ),
       body: Stack(
         children: [
-          // Always-hidden 1x1 bridge WebView (NO Web SAP tab shown!)
-          Offstage(
-            offstage: true,
-            child: SizedBox(
-              width: 1,
-              height: 1,
+          // Attached non-zero hidden WebView behind the opaque Material surface
+          // so Android Chromium always executes UI5 & JS fetch cleanly.
+          Positioned.fill(
+            child: IgnorePointer(
               child: WebViewWidget(controller: _bridgeController),
             ),
           ),
-
-          if (_tabIndex == 0) _buildTimesheetTab(),
-          if (_tabIndex == 1) _buildLeaveBalanceTab(),
-          if (_tabIndex == 2) _buildAccountTab(),
+          Positioned.fill(
+            child: Container(
+              color: const Color(0xFFF4F7F9),
+              child: _tabIndex == 0
+                  ? _buildTimesheetTab()
+                  : _tabIndex == 1
+                      ? _buildLeaveBalanceTab()
+                      : _buildAccountTab(),
+            ),
+          ),
         ],
       ),
       bottomNavigationBar: NavigationBar(
@@ -186,14 +316,16 @@ class _HomeScreenState extends State<HomeScreen> {
           // Week selector
           Card(
             color: Colors.white,
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+            shape:
+                RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
                   IconButton(
-                    icon: const Icon(Icons.chevron_left, color: Color(0xFF00ACBB)),
+                    icon: const Icon(Icons.chevron_left,
+                        color: Color(0xFF00ACBB)),
                     onPressed: () {
                       setState(() => _selectedDate =
                           _selectedDate.subtract(const Duration(days: 7)));
@@ -215,10 +347,11 @@ class _HomeScreenState extends State<HomeScreen> {
                     ],
                   ),
                   IconButton(
-                    icon: const Icon(Icons.chevron_right, color: Color(0xFF00ACBB)),
+                    icon: const Icon(Icons.chevron_right,
+                        color: Color(0xFF00ACBB)),
                     onPressed: () {
-                      setState(() =>
-                          _selectedDate = _selectedDate.add(const Duration(days: 7)));
+                      setState(() => _selectedDate =
+                          _selectedDate.add(const Duration(days: 7)));
                       _loadAllData();
                     },
                   ),
@@ -245,8 +378,40 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
               ),
 
-            // Summary Card from SAP REST timeSheetSummaries
-            if (_summary != null) _buildSummaryCard(_summary!),
+            if (_odataSummary != null || _restSummary != null)
+              _buildSummaryCard(),
+
+            if (_valuationResults.any((v) =>
+                (v['inHoursAndMinutes'] ?? '').toString().trim().isNotEmpty)) ...[
+              const SizedBox(height: 14),
+              const Text('Tổng kết thực tế',
+                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
+              const SizedBox(height: 8),
+              Card(
+                color: Colors.white,
+                shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(14)),
+                child: Padding(
+                  padding: const EdgeInsets.all(14),
+                  child: Column(
+                    children: _valuationResults
+                        .where((v) =>
+                            (v['inHoursAndMinutes'] ?? '')
+                                .toString()
+                                .trim()
+                                .isNotEmpty)
+                        .map((v) {
+                      final name =
+                          (v['timeTypeGroupName'] ?? 'Khoản công').toString();
+                      final valText = _formatHhMmDuration(
+                          v['inHoursAndMinutes']?.toString());
+                      return _rowStat(name, valText,
+                          highlight: name.toLowerCase().contains('tăng ca'));
+                    }).toList(),
+                  ),
+                ),
+              ),
+            ],
 
             const SizedBox(height: 14),
             const Text('Sự kiện quẹt thẻ (Clock In / Out)',
@@ -266,87 +431,14 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
               )
             else
-              ..._events.map((ev) => Card(
-                    color: Colors.white,
-                    margin: const EdgeInsets.only(bottom: 8),
-                    shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(14)),
-                    child: ListTile(
-                      leading: const CircleAvatar(
-                        backgroundColor: Color(0xFFE0F7FA),
-                        child: Icon(Icons.fingerprint, color: Color(0xFF00ACBB)),
-                      ),
-                      title: Text(
-                          '${ev['timeEventTypeCode'] ?? ev['typeName'] ?? 'Quẹt thẻ'}',
-                          style: const TextStyle(fontWeight: FontWeight.bold)),
-                      subtitle: Text(
-                          '${ev['eventDate'] ?? ''} • ${ev['eventTime'] ?? ev['timestamp'] ?? ''}'),
-                    ),
-                  )),
+              ..._events.map(_buildEventCard),
 
             if (_days.isNotEmpty) ...[
               const SizedBox(height: 14),
-              const Text('Lịch làm việc & Công từng ngày',
+              const Text('Chi tiết công từng ngày',
                   style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
               const SizedBox(height: 8),
-              ..._days.map((d) => Card(
-                    color: Colors.white,
-                    margin: const EdgeInsets.only(bottom: 8),
-                    shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(14)),
-                    child: ListTile(
-                      title: Text('${d['date'] ?? d['shiftDate'] ?? ''}',
-                          style: const TextStyle(fontWeight: FontWeight.bold)),
-                      subtitle: Text(
-                        'Kế hoạch: ${d['plannedWorkingTime'] ?? d['plannedHours'] ?? '-'} • Đã ghi: ${d['recordedWorkingTime'] ?? d['recordedHours'] ?? '-'}',
-                      ),
-                    ),
-                  )),
-            ],
-
-            if (_absences.isNotEmpty) ...[
-              const SizedBox(height: 14),
-              const Text('Nghỉ phép / Vắng mặt trong tuần',
-                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
-              const SizedBox(height: 8),
-              ..._absences.map((a) => Card(
-                    color: Colors.white,
-                    margin: const EdgeInsets.only(bottom: 8),
-                    shape: RoundedRectangleBorder(
-                        borderRadius: BorderRadius.circular(14)),
-                    child: ListTile(
-                      leading: const Icon(Icons.event_busy, color: Colors.orange),
-                      title: Text('${a['timeTypeName'] ?? a['timeType'] ?? 'Nghỉ phép'}'),
-                      subtitle: Text(
-                          '${a['startDate'] ?? ''} → ${a['endDate'] ?? ''} • ${a['approvalStatus'] ?? ''}'),
-                    ),
-                  )),
-            ],
-
-            if (_summary == null && _days.isEmpty && _domLines.isNotEmpty) ...[
-              const SizedBox(height: 14),
-              const Text('Dữ liệu từ bảng công',
-                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
-              const SizedBox(height: 8),
-              Card(
-                color: Colors.white,
-                shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(14)),
-                child: Padding(
-                  padding: const EdgeInsets.all(14),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: _domLines
-                        .where((l) => l.length > 2)
-                        .take(25)
-                        .map((l) => Padding(
-                              padding: const EdgeInsets.symmetric(vertical: 3),
-                              child: Text(l, style: const TextStyle(fontSize: 13)),
-                            ))
-                        .toList(),
-                  ),
-                ),
-              ),
+              ..._days.map(_buildDayCard),
             ],
           ],
         ],
@@ -354,20 +446,39 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  Widget _buildSummaryCard(Map<String, dynamic> s) {
-    final start = (s['startDate'] ?? '').toString();
-    final end = (s['endDate'] ?? '').toString();
-    final statusName = (s['status']?['formattedName'] ?? '—').toString();
-    final planned = (s['plannedTime']?['formattedWithUnit'] ?? '—').toString();
-    final recorded = (s['recordedTime']?['formattedWithUnit'] ?? '—').toString();
-    final overtime =
-        (s['recordedOvertime']?['formattedWithUnit'] ?? '0:00 giờ').toString();
+  Widget _buildSummaryCard() {
+    final o = _odataSummary ?? {};
+    final r = _restSummary ?? {};
+
+    final startRaw = (o['startDate'] ?? r['startDate'] ?? '').toString();
+    final endRaw = (o['endDate'] ?? r['endDate'] ?? '').toString();
+    final headerRange = startRaw.isNotEmpty
+        ? '${_formatDateShort(startRaw)} → ${_formatDateShort(endRaw)}'
+        : 'Tuần hiện tại';
+
+    final statusName = (o['approvalStatusText'] ??
+            r['status']?['formattedName'] ??
+            '—')
+        .toString();
+
+    final oPlanned = o['plannedWorkingTimeHoursAndMinutes']?.toString();
+    final rPlanned = r['plannedTime']?['formattedWithUnit']?.toString();
+    final planned = (oPlanned != null && oPlanned.isNotEmpty)
+        ? _formatHhMmDuration(oPlanned)
+        : (rPlanned ?? '—');
+
+    final oRecorded = o['recordedWorkingTimeHoursAndMinutes']?.toString();
+    final rRecorded = r['recordedTime']?['formattedWithUnit']?.toString();
+    final recorded = (oRecorded != null && oRecorded.isNotEmpty)
+        ? _formatHhMmDuration(oRecorded)
+        : (rRecorded ?? '—');
+
+    final overtime = r['recordedOvertime']?['formattedWithUnit']?.toString();
     final missingDays =
-        (s['workingDaysWithoutRecordingUntilAtDate']?['formattedWithUnit'] ?? '0 ngày')
-            .toString();
-    final diff =
-        (s['differencePlannedAndRecordedTimeUntilAtDate']?['formattedWithUnit'] ?? '0 giờ')
-            .toString();
+        r['workingDaysWithoutRecordingUntilAtDate']?['formattedWithUnit']?.toString();
+    final diff = r['differencePlannedAndRecordedTimeUntilAtDate']
+            ?['formattedWithUnit']
+        ?.toString();
 
     return Card(
       color: Colors.white,
@@ -382,7 +493,7 @@ class _HomeScreenState extends State<HomeScreen> {
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
                 Text(
-                  start.isNotEmpty ? '$start → $end' : 'Tuần hiện tại',
+                  headerRange,
                   style: const TextStyle(
                       fontWeight: FontWeight.bold,
                       fontSize: 14,
@@ -408,9 +519,230 @@ class _HomeScreenState extends State<HomeScreen> {
             const Divider(height: 20),
             _rowStat('Thời gian kế hoạch', planned),
             _rowStat('Thời gian đã ghi', recorded, highlight: true),
-            _rowStat('Tăng ca đã ghi', overtime),
-            _rowStat('Ngày chưa có công', missingDays),
-            _rowStat('Chênh lệch tới hôm nay', diff),
+            if (overtime != null) _rowStat('Tăng ca đã ghi', overtime),
+            if (missingDays != null)
+              _rowStat('Ngày chưa có công', missingDays),
+            if (diff != null) _rowStat('Chênh lệch tới ngày xem', diff),
+          ],
+        ),
+      ),
+    );
+  }
+
+  String _formatDateShort(String iso) {
+    final dt = DateTime.tryParse(iso);
+    if (dt == null) return iso;
+    return DateFormat('dd/MM/yyyy').format(dt);
+  }
+
+  Widget _buildEventCard(Map<String, dynamic> ev) {
+    final tsRaw = (ev['timestampLocal'] ?? '').toString();
+    final parsed = _parseTimestampLocal(tsRaw);
+    final nav = ev['timeEventTypeNav'] as Map<String, dynamic>?;
+    final typeName = (nav?['name'] ??
+            nav?['description'] ??
+            nav?['event'] ??
+            ev['timeEventTypeCode'] ??
+            'Quẹt thẻ')
+        .toString();
+    final lower = typeName.toLowerCase();
+    final isIn = lower.contains('in') ||
+        lower.contains('vào') ||
+        ev['timeEventTypeCode'] == 'P10' ||
+        ev['timeEventTypeCode'] == 'C10';
+    final status = (ev['approvalStatusStr'] ?? ev['pairingStatusStr'] ?? '')
+        .toString();
+
+    return Card(
+      color: Colors.white,
+      margin: const EdgeInsets.only(bottom: 8),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+      child: ListTile(
+        leading: CircleAvatar(
+          backgroundColor:
+              isIn ? const Color(0xFFE0F7FA) : const Color(0xFFFFF3E0),
+          child: Icon(
+            isIn ? Icons.login_rounded : Icons.logout_rounded,
+            color: isIn ? const Color(0xFF00ACBB) : Colors.deepOrange,
+          ),
+        ),
+        title: Text(typeName, style: const TextStyle(fontWeight: FontWeight.bold)),
+        subtitle: Text(
+          status.isNotEmpty
+              ? '${parsed['displayDate']} • ${parsed['timeHm']} • $status'
+              : '${parsed['displayDate']} • ${parsed['timeHm']}',
+        ),
+        trailing: Text(
+          parsed['timeHm'] ?? '',
+          style: TextStyle(
+            fontSize: 16,
+            fontWeight: FontWeight.w800,
+            color: isIn ? const Color(0xFF00ACBB) : Colors.deepOrange,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildDayCard(Map<String, dynamic> d) {
+    final shiftDate = (d['shiftDate'] ?? '').toString();
+    final summary = d['summary'] as Map<String, dynamic>? ?? {};
+    final plannedMins = summary['plannedWorkingTimeInMinutes'];
+    final recordedMins = summary['recordedWorkingTimeInMinutes'];
+    final recordedNum = recordedMins is num ? recordedMins : 0;
+    final dayModel = summary['dayModelExternalName']?.toString();
+
+    final attendances = (d['attendances'] as List?)
+            ?.whereType<Map<String, dynamic>>()
+            .toList() ??
+        [];
+    final absences = (d['absences'] as List?)
+            ?.whereType<Map<String, dynamic>>()
+            .toList() ??
+        [];
+    final segments = (d['plannedAttendanceSegments'] as List?)
+            ?.whereType<Map<String, dynamic>>()
+            .toList() ??
+        [];
+
+    final dayEvents = _events.where((ev) {
+      final p = _parseTimestampLocal((ev['timestampLocal'] ?? '').toString());
+      return p['dateIso'] == shiftDate;
+    }).toList();
+
+    final shiftRangeParts = segments
+        .where((s) => s['category'] != 'BREAK')
+        .map((s) =>
+            '${_shortTime(s['startTime']?.toString())} - ${_shortTime(s['endTime']?.toString())}')
+        .toList();
+
+    return Card(
+      color: Colors.white,
+      margin: const EdgeInsets.only(bottom: 10),
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                Expanded(
+                  child: Text(
+                    _weekdayLabelVi(shiftDate),
+                    style: const TextStyle(
+                        fontSize: 14, fontWeight: FontWeight.bold),
+                  ),
+                ),
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                  decoration: BoxDecoration(
+                    color: recordedNum > 0
+                        ? const Color(0xFF00ACBB).withOpacity(0.14)
+                        : Colors.grey.shade100,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Text(
+                    _formatMinutes(recordedMins),
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.bold,
+                      color: recordedNum > 0
+                          ? const Color(0xFF00838F)
+                          : Colors.black54,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 4),
+            Text(
+              'Kế hoạch: ${_formatMinutes(plannedMins)}'
+              '${dayModel != null && dayModel.isNotEmpty ? ' • $dayModel' : ''}'
+              '${shiftRangeParts.isNotEmpty ? ' (${shiftRangeParts.join(', ')})' : ''}',
+              style: const TextStyle(fontSize: 12, color: Colors.black54),
+            ),
+            if (dayEvents.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 6,
+                children: dayEvents.map((ev) {
+                  final parsed = _parseTimestampLocal(
+                      (ev['timestampLocal'] ?? '').toString());
+                  final nav = ev['timeEventTypeNav'] as Map<String, dynamic>?;
+                  final lbl =
+                      (nav?['name'] ?? ev['timeEventTypeCode'] ?? 'Quẹt thẻ')
+                          .toString();
+                  return Chip(
+                    materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    visualDensity: VisualDensity.compact,
+                    backgroundColor: const Color(0xFFE0F7FA),
+                    label: Text('$lbl: ${parsed['timeHm'] ?? ''}',
+                        style: const TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.bold,
+                            color: Color(0xFF00838F))),
+                  );
+                }).toList(),
+              ),
+            ],
+            if (attendances.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              ...attendances.map((att) {
+                final attNav = att['attendanceType'] as Map<String, dynamic>?;
+                final label = (att['attendanceTypeName'] ??
+                        attNav?['name'] ??
+                        'Thời gian làm việc')
+                    .toString();
+                final startT = _shortTime(att['startTime']?.toString());
+                final endT = _shortTime(att['endTime']?.toString());
+                return Padding(
+                  padding: const EdgeInsets.only(top: 3),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.schedule,
+                          size: 14, color: Color(0xFF00ACBB)),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          '$label: $startT - $endT',
+                          style: const TextStyle(fontSize: 12),
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              }),
+            ],
+            if (absences.isNotEmpty) ...[
+              const SizedBox(height: 6),
+              ...absences.map((ab) {
+                final label = (ab['absenceTypeName'] ?? 'Nghỉ phép').toString();
+                final startT = _shortTime(ab['startTime']?.toString());
+                final endT = _shortTime(ab['endTime']?.toString());
+                final st = (ab['approvalStatusText'] ?? '').toString();
+                return Padding(
+                  padding: const EdgeInsets.only(top: 3),
+                  child: Row(
+                    children: [
+                      const Icon(Icons.event_busy,
+                          size: 14, color: Colors.orange),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          '$label${startT.isNotEmpty ? ': $startT - $endT' : ''}${st.isNotEmpty ? ' ($st)' : ''}',
+                          style: const TextStyle(
+                              fontSize: 12, color: Colors.deepOrange),
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+              }),
+            ],
           ],
         ),
       ),
@@ -423,7 +755,11 @@ class _HomeScreenState extends State<HomeScreen> {
       child: Row(
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: [
-          Text(label, style: const TextStyle(fontSize: 13, color: Colors.black54)),
+          Flexible(
+            child: Text(label,
+                style: const TextStyle(fontSize: 13, color: Colors.black54)),
+          ),
+          const SizedBox(width: 10),
           Text(
             val,
             style: TextStyle(
@@ -460,8 +796,8 @@ class _HomeScreenState extends State<HomeScreen> {
             ..._typeBalances.map((m) {
               final name =
                   (m['timeType']?['externalName'] ?? 'Loại phép').toString();
-              final bal = (m['balance']?['formattedWithUnit'] ?? '0 ngày')
-                  .toString();
+              final bal =
+                  (m['balance']?['formattedWithUnit'] ?? '0 ngày').toString();
               return Card(
                 color: Colors.white,
                 margin: const EdgeInsets.only(bottom: 10),
@@ -472,7 +808,8 @@ class _HomeScreenState extends State<HomeScreen> {
                     backgroundColor: Color(0xFFE0F7FA),
                     child: Icon(Icons.beach_access, color: Color(0xFF00ACBB)),
                   ),
-                  title: Text(name, style: const TextStyle(fontWeight: FontWeight.bold)),
+                  title: Text(name,
+                      style: const TextStyle(fontWeight: FontWeight.bold)),
                   trailing: Text(bal,
                       style: const TextStyle(
                           fontSize: 15,
@@ -481,7 +818,6 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
               );
             }),
-
           if (_accountBalances.isNotEmpty) ...[
             const SizedBox(height: 16),
             const Text('Chi tiết tài khoản theo kỳ',
@@ -544,7 +880,8 @@ class _HomeScreenState extends State<HomeScreen> {
       children: [
         Card(
           color: Colors.white,
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+          shape:
+              RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
           child: Padding(
             padding: const EdgeInsets.all(20),
             child: Column(
@@ -560,9 +897,15 @@ class _HomeScreenState extends State<HomeScreen> {
                 ),
                 const SizedBox(height: 10),
                 Text(
-                  'Mã nhân viên: ${SapService().employeeId ?? 'Chưa rõ'}',
+                  SapService().employeeName,
+                  textAlign: TextAlign.center,
                   style: const TextStyle(
                       fontSize: 16, fontWeight: FontWeight.bold),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  'Mã nhân viên: ${SapService().employeeId ?? 'Chưa rõ'}',
+                  style: const TextStyle(fontSize: 14, color: Colors.black87),
                 ),
                 const SizedBox(height: 4),
                 Text(
@@ -576,7 +919,8 @@ class _HomeScreenState extends State<HomeScreen> {
         const SizedBox(height: 16),
         Card(
           color: Colors.white,
-          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+          shape:
+              RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
           child: Column(
             children: [
               ListTile(
