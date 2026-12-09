@@ -287,25 +287,36 @@ class SapService {
       var summaryRel = ${jsonEncode(summaryRelUrl)};
       var eventsRel = ${jsonEncode(eventsRelUrl)};
 
-      function extractBatchJson(batchText) {
-        if (!batchText) return null;
-        // Find largest JSON object inside multipart/mixed HTTP response
-        var parts = batchText.split(/--batch[^\\r\\n]*/);
-        for (var i = 0; i < parts.length; i++) {
+      function extractBatchResult(batchText) {
+        if (!batchText) return { status: 0, json: null };
+        var httpMatch = batchText.match(/HTTP\/1\.[01]\s+(\d{3})/);
+        var innerStatus = httpMatch ? parseInt(httpMatch[1], 10) : 0;
+
+        // Split by MIME multipart parts ("Content-Type: application/http") regardless of boundary string
+        var parts = batchText.split(/Content-Type:\s*application\/http/i);
+        for (var i = 1; i < parts.length; i++) {
           var p = parts[i];
-          var bodyIdx = p.indexOf('\\r\\n\\r\\n{');
-          if (bodyIdx === -1) bodyIdx = p.indexOf('\\n\\n{');
-          var braceIdx = p.indexOf('{', bodyIdx >= 0 ? bodyIdx : 0);
+          var pm = p.match(/HTTP\/1\.[01]\s+(\d{3})/);
+          var pStatus = pm ? parseInt(pm[1], 10) : innerStatus;
+          var braceIdx = p.indexOf('{');
           var lastBrace = p.lastIndexOf('}');
           if (braceIdx !== -1 && lastBrace > braceIdx) {
             var candidate = p.slice(braceIdx, lastBrace + 1);
             try {
               var parsed = JSON.parse(candidate);
-              if (parsed && !parsed.error) return parsed;
+              if (parsed && !parsed.error) {
+                return { status: pStatus || 200, json: parsed };
+              }
+              if (parsed && parsed.error) {
+                return { status: pStatus || 400, json: null, error: parsed.error };
+              }
             } catch (_) {}
           }
+          if (pStatus >= 400) {
+            return { status: pStatus, json: null };
+          }
         }
-        return null;
+        return { status: innerStatus, json: null };
       }
 
       async function queryOData(serviceBase, relUrl) {
@@ -328,6 +339,12 @@ class SapService {
         }
         if (r.status === 401) {
           return { status: 401, json: null };
+        }
+        if (r.status === 404) {
+          var errTxt = await r.text().catch(function() { return ''; });
+          if (errTxt.indexOf('Entity not found') !== -1) {
+            return { status: 404, json: null };
+          }
         }
 
         // Fallback: OData v4 \$batch POST (how SAPUI5 executes these exact queries)
@@ -369,8 +386,15 @@ class SapService {
           headers: batchHeaders,
           body: batchBody
         });
+        if (bRes.status === 401) {
+          return { status: 401, json: null };
+        }
         var bText = await bRes.text();
-        return { status: bRes.status, json: extractBatchJson(bText) };
+        var parsedBatch = extractBatchResult(bText);
+        return {
+          status: parsedBatch.status || bRes.status,
+          json: parsedBatch.json
+        };
       }
 
       var sOut = await queryOData(attBase, summaryRel);
@@ -390,11 +414,13 @@ class SapService {
         'valuationResults': <Map<String, dynamic>>[],
         'events': <Map<String, dynamic>>[],
         'unauthorized': false,
+        'notFound': false,
       };
     }
 
     final unauthorized =
         result['summaryStatus'] == 401 || result['eventsStatus'] == 401;
+    final notFound = result['summaryStatus'] == 404;
 
     Map<String, dynamic>? odataSummary;
     final rawSummary = result['summaryJson'];
@@ -429,6 +455,7 @@ class SapService {
       'valuationResults': valuationResults,
       'events': events,
       'unauthorized': unauthorized,
+      'notFound': notFound,
     };
   }
 }

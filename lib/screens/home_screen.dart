@@ -15,6 +15,7 @@ class _HomeScreenState extends State<HomeScreen> {
   int _tabIndex = 0;
   DateTime _selectedDate = DateTime.now();
   bool _loading = true;
+  bool _notFoundPeriod = false;
   String? _errorMsg;
 
   Map<String, dynamic>? _restSummary;
@@ -106,6 +107,7 @@ class _HomeScreenState extends State<HomeScreen> {
     if (!mounted) return;
     setState(() {
       _loading = true;
+      _notFoundPeriod = false;
       _errorMsg = null;
     });
 
@@ -113,6 +115,7 @@ class _HomeScreenState extends State<HomeScreen> {
     await SapService().resolveIdentity();
 
     final dateIso = DateFormat('yyyy-MM-dd').format(_selectedDate);
+    final todayIso = DateFormat('yyyy-MM-dd').format(DateTime.now());
     final weekStart =
         _selectedDate.subtract(Duration(days: _selectedDate.weekday - 1));
     final weekEndNextDay = weekStart.add(const Duration(days: 7));
@@ -121,8 +124,8 @@ class _HomeScreenState extends State<HomeScreen> {
 
     final results = await Future.wait([
       SapService().fetchTimeSheetSummary(dateIso),
-      SapService().fetchTimeTypeBalances(dateIso),
-      SapService().fetchTimeAccountBalances(dateIso),
+      SapService().fetchTimeTypeBalances(todayIso),
+      SapService().fetchTimeAccountBalances(todayIso),
       SapService()
           .fetchAttendanceAndClockEvents(dateIso, startIso, endNextDayIso),
     ]);
@@ -152,11 +155,14 @@ class _HomeScreenState extends State<HomeScreen> {
           [];
       _events = (odata['events'] as List?)?.cast<Map<String, dynamic>>() ?? [];
       _loading = false;
+      _notFoundPeriod = odata['notFound'] == true &&
+          _odataSummary == null &&
+          _restSummary == null;
 
       if (_restSummary == null &&
           _odataSummary == null &&
           _days.isEmpty &&
-          _typeBalances.isEmpty) {
+          !_notFoundPeriod) {
         _errorMsg =
             'Không tải được dữ liệu SAP. Kéo xuống để thử lại hoặc đăng nhập lại.';
       }
@@ -303,17 +309,35 @@ class _HomeScreenState extends State<HomeScreen> {
   // ── TAB 1: BẢNG CÔNG NATIVE ──────────────────────────────────────────────
 
   Widget _buildTimesheetTab() {
+    final selDate = DateTime(
+        _selectedDate.year, _selectedDate.month, _selectedDate.day);
     final weekStart =
-        _selectedDate.subtract(Duration(days: _selectedDate.weekday - 1));
+        selDate.subtract(Duration(days: selDate.weekday - 1));
     final weekEnd = weekStart.add(const Duration(days: 6));
     final fmt = DateFormat('dd/MM/yyyy');
+
+    final curStartRaw =
+        (_odataSummary?['startDate'] ?? _restSummary?['startDate'])?.toString();
+    final curEndRaw =
+        (_odataSummary?['endDate'] ?? _restSummary?['endDate'])?.toString();
+    final curStart =
+        curStartRaw != null ? DateTime.tryParse(curStartRaw) : null;
+    final curEnd = curEndRaw != null ? DateTime.tryParse(curEndRaw) : null;
+
+    final headerStart = curStart ?? weekStart;
+    final headerEnd = curEnd ?? weekEnd;
+
+    final now = DateTime.now();
+    final nowDate = DateTime(now.year, now.month, now.day);
+    final isCurrentPeriod = !nowDate.isBefore(headerStart) &&
+        !nowDate.isAfter(headerEnd);
 
     return RefreshIndicator(
       onRefresh: _loadAllData,
       child: ListView(
         padding: const EdgeInsets.all(16),
         children: [
-          // Week selector
+          // Week / Timesheet Period selector (follows SAP startDate - 1 / endDate + 1 rules)
           Card(
             color: Colors.white,
             shape:
@@ -326,34 +350,81 @@ class _HomeScreenState extends State<HomeScreen> {
                   IconButton(
                     icon: const Icon(Icons.chevron_left,
                         color: Color(0xFF00ACBB)),
-                    onPressed: () {
-                      setState(() => _selectedDate =
-                          _selectedDate.subtract(const Duration(days: 7)));
-                      _loadAllData();
-                    },
+                    tooltip: 'Tuần trước',
+                    onPressed: _loading
+                        ? null
+                        : () {
+                            final nextTarget = curStart != null
+                                ? curStart.subtract(const Duration(days: 1))
+                                : weekStart.subtract(const Duration(days: 1));
+                            setState(() => _selectedDate = nextTarget);
+                            _loadAllData();
+                          },
                   ),
                   Column(
                     children: [
-                      const Text('TUẦN CHẤM CÔNG',
+                      const Text('KỲ CHẤM CÔNG',
                           style: TextStyle(
                               fontSize: 11,
                               fontWeight: FontWeight.bold,
                               color: Color(0xFF00ACBB))),
                       Text(
-                        '${fmt.format(weekStart)} – ${fmt.format(weekEnd)}',
+                        '${fmt.format(headerStart)} – ${fmt.format(headerEnd)}',
                         style: const TextStyle(
                             fontSize: 15, fontWeight: FontWeight.bold),
                       ),
+                      if (!isCurrentPeriod)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 4),
+                          child: InkWell(
+                            onTap: _loading
+                                ? null
+                                : () {
+                                    setState(
+                                        () => _selectedDate = DateTime.now());
+                                    _loadAllData();
+                                  },
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 10, vertical: 3),
+                              decoration: BoxDecoration(
+                                color:
+                                    const Color(0xFF00ACBB).withOpacity(0.12),
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              child: const Text(
+                                'Về tuần hiện tại',
+                                style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.bold,
+                                    color: Color(0xFF00838F)),
+                              ),
+                            ),
+                          ),
+                        ),
                     ],
                   ),
                   IconButton(
                     icon: const Icon(Icons.chevron_right,
                         color: Color(0xFF00ACBB)),
-                    onPressed: () {
-                      setState(() => _selectedDate =
-                          _selectedDate.add(const Duration(days: 7)));
-                      _loadAllData();
-                    },
+                    tooltip: 'Tuần sau',
+                    onPressed: _loading
+                        ? null
+                        : () {
+                            final selDay = DateTime(_selectedDate.year,
+                                _selectedDate.month, _selectedDate.day);
+                            final DateTime nextTarget;
+                            if (curEnd != null) {
+                              nextTarget = curEnd.add(const Duration(days: 1));
+                            } else if (selDay.isBefore(weekEnd)) {
+                              nextTarget = weekEnd;
+                            } else {
+                              nextTarget =
+                                  weekEnd.add(const Duration(days: 1));
+                            }
+                            setState(() => _selectedDate = nextTarget);
+                            _loadAllData();
+                          },
                   ),
                 ],
               ),
@@ -375,6 +446,40 @@ class _HomeScreenState extends State<HomeScreen> {
                   padding: const EdgeInsets.all(14),
                   child: Text(_errorMsg!,
                       style: const TextStyle(color: Colors.red, fontSize: 13)),
+                ),
+              ),
+
+            if (_notFoundPeriod)
+              Card(
+                color: const Color(0xFFFFF8E1),
+                shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(14)),
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Row(
+                        children: [
+                          Icon(Icons.info_outline, color: Colors.orange),
+                          SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              'Không có bảng công cho khoảng thời gian này',
+                              style: TextStyle(
+                                  fontWeight: FontWeight.bold, fontSize: 14),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        'SAP trả về chưa có bảng công tại ngày ${fmt.format(_selectedDate)} (có thể nằm trước ngày bắt đầu hiệu lực chấm công của tài khoản).',
+                        style: const TextStyle(
+                            fontSize: 13, color: Colors.black87),
+                      ),
+                    ],
+                  ),
                 ),
               ),
 
@@ -413,32 +518,37 @@ class _HomeScreenState extends State<HomeScreen> {
               ),
             ],
 
-            const SizedBox(height: 14),
-            const Text('Sự kiện quẹt thẻ (Clock In / Out)',
-                style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
-            const SizedBox(height: 8),
-            if (_events.isEmpty)
-              Card(
-                color: Colors.white,
-                shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(14)),
-                child: const Padding(
-                  padding: EdgeInsets.all(14),
-                  child: Text(
-                    'Chưa có sự kiện quẹt thẻ (Clock In/Out) được ghi nhận trong tuần này.',
-                    style: TextStyle(color: Colors.black54, fontSize: 13),
+            if (!_notFoundPeriod || _events.isNotEmpty) ...[
+              const SizedBox(height: 14),
+              const Text('Sự kiện quẹt thẻ (Clock In / Out)',
+                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
+              const SizedBox(height: 8),
+              if (_events.isEmpty)
+                Card(
+                  color: Colors.white,
+                  shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(14)),
+                  child: const Padding(
+                    padding: EdgeInsets.all(14),
+                    child: Text(
+                      'Chưa có sự kiện quẹt thẻ (Clock In/Out) được ghi nhận trong tuần này.',
+                      style: TextStyle(color: Colors.black54, fontSize: 13),
+                    ),
                   ),
-                ),
-              )
-            else
-              ..._events.map(_buildEventCard),
+                )
+              else
+                ..._events.map(_buildEventCard),
+            ],
 
             if (_days.isNotEmpty) ...[
               const SizedBox(height: 14),
               const Text('Chi tiết công từng ngày',
                   style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
               const SizedBox(height: 8),
-              ..._days.map(_buildDayCard),
+              ...([..._days]..sort((a, b) => (a['shiftDate'] ?? '')
+                    .toString()
+                    .compareTo((b['shiftDate'] ?? '').toString())))
+                  .map(_buildDayCard),
             ],
           ],
         ],
